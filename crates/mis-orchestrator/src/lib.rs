@@ -1574,6 +1574,14 @@ pub fn router(app: App) -> Router {
         )
         .route("/api/apps/{slug}/restore", post(restore_app))
         .route(
+            "/api/apps/{slug}/records/{space}/{collection}",
+            get(app_records),
+        )
+        .route(
+            "/api/apps/{slug}/records/{space}/{collection}/{id}",
+            get(app_record),
+        )
+        .route(
             "/api/apps/{slug}/draft",
             post(propose_draft).layer(axum::extract::DefaultBodyLimit::max(DRAFT_BODY)),
         )
@@ -3465,6 +3473,105 @@ async fn app_backups(
     match list.await.expect("listing backups doesn't panic") {
         Some(list) => Json(list).into_response(),
         None => (StatusCode::NOT_FOUND, "no such app").into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct RecordsParams {
+    /// A [`RecordQuery`] as JSON (list only).
+    q: Option<String>,
+    /// Whose `me` records to read: an email. Required for the `me` space, ignored for `shared`.
+    user: Option<String>,
+}
+
+/// The records store and the owner key for `space` (the user for `me`), or the refusal.
+fn records_scope(
+    app: &App,
+    slug: &str,
+    space: Space,
+    user: Option<&str>,
+) -> Result<(Arc<apps::Apps>, String), (StatusCode, &'static str)> {
+    let Some(apps) = app.apps.clone() else {
+        let off = "apps are off: no state dir";
+        return Err((StatusCode::SERVICE_UNAVAILABLE, off));
+    };
+    if !apps::valid_slug(slug) || apps.live(slug).is_none() {
+        return Err((StatusCode::NOT_FOUND, "no such app"));
+    }
+    // Subjects are trimmed and lowercased where they sign in (`app_access`); match that.
+    let user = user.map(|u| u.trim().to_ascii_lowercase());
+    let owner = match (space, user.as_deref().filter(|u| !u.is_empty())) {
+        (Space::Me, None) => {
+            return Err((StatusCode::BAD_REQUEST, "the me space needs ?user=<email>"))
+        }
+        (space, user) => records::owner(space, user.unwrap_or("")).to_string(),
+    };
+    Ok((apps, owner))
+}
+
+/// `GET /api/apps/{slug}/records/{space}/{collection}?q=&user=`: a [`Page`] of the live
+/// app's records. Full scope only; reads, never writes.
+async fn app_records(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((slug, space, collection)): Path<(String, Space, String)>,
+    Params(p): Params<RecordsParams>,
+) -> Response {
+    if let Err(refused) = app.admit_full(&headers, peer, "/api/apps").await {
+        return refused.into_response();
+    }
+    let (apps, owner) = match records_scope(&app, &slug, space, p.user.as_deref()) {
+        Ok(x) => x,
+        Err(r) => return r.into_response(),
+    };
+    let q: RecordQuery = match p.q.as_deref().map(serde_json::from_str).transpose() {
+        Ok(q) => q.unwrap_or_default(),
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("q: {e}")).into_response(),
+    };
+    let c = match records::compile(space, &owner, &collection, &q) {
+        Ok(c) => c,
+        Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
+    };
+    let read = tokio::task::spawn_blocking(move || apps.records().list(&slug, &q, &c));
+    match read.await.expect("reading records doesn't panic") {
+        Ok(page) => Json(page).into_response(),
+        Err(e) => {
+            tracing::error!("records list: {e:#}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "records unavailable").into_response()
+        }
+    }
+}
+
+/// `GET /api/apps/{slug}/records/{space}/{collection}/{id}?user=`: an [`Envelope`], 404 if
+/// there is none. Full scope only.
+async fn app_record(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((slug, space, collection, id)): Path<(String, Space, String, String)>,
+    Params(p): Params<RecordsParams>,
+) -> Response {
+    if let Err(refused) = app.admit_full(&headers, peer, "/api/apps").await {
+        return refused.into_response();
+    }
+    let (apps, owner) = match records_scope(&app, &slug, space, p.user.as_deref()) {
+        Ok(x) => x,
+        Err(r) => return r.into_response(),
+    };
+    if !records::valid_collection(&collection) || !records::valid_id(&id) {
+        return (StatusCode::BAD_REQUEST, "bad collection or id").into_response();
+    }
+    let read = tokio::task::spawn_blocking(move || {
+        apps.records().get(&slug, space, &owner, &collection, &id)
+    });
+    match read.await.expect("reading records doesn't panic") {
+        Ok(Some(e)) => Json(e).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "no such record").into_response(),
+        Err(e) => {
+            tracing::error!("records get: {e:#}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "records unavailable").into_response()
+        }
     }
 }
 
