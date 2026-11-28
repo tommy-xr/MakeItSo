@@ -4576,6 +4576,8 @@ async fn refused_everywhere_else(base: &str, headers: &[(&'static str, &str)]) {
         ("GET", "/api/apps/a/backups".into()),
         ("POST", "/api/apps/a/backups".into()),
         ("POST", "/api/apps/a/restore".into()),
+        ("GET", "/api/apps/a/records/shared/notes".into()),
+        ("GET", "/api/apps/a/records/shared/notes/x".into()),
         ("GET", "/api/boards/app/_new".into()),
         ("POST", "/api/boards/app/a/send".into()),
         ("GET", "/api/sessions".into()),
@@ -6918,6 +6920,42 @@ async fn app_backups_restore_and_the_pre_restore_one_undoes_it() {
     use BackupKind::*;
     assert_eq!(kinds, [Manual, PreRestore, PreRestore]);
     assert!(list.iter().all(|b| b.size > 0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_admin_reads_an_apps_records_with_the_full_token_only() {
+    let (mis, apps, dir) = live_demo(with_read_token(), Default::default()).await;
+    let op = put_op("shared", "a", 0, 7.into());
+    assert_eq!(app_post(&apps, MUTATIONS, "", &op).await.0, 200);
+    let list = "/api/apps/demo/records/shared/notes";
+    let (status, body) = get_json(&mis, list, "s").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#""id":"a""#), "{body}");
+    let (status, body) = get_json(&mis, &format!("{list}/a"), "s").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#""rev":1"#), "{body}");
+    assert_eq!(get_json(&mis, &format!("{list}/nope"), "s").await.0, 404);
+    // The read-only token can't see records; `me` needs a user; a bad slug or query is refused.
+    assert_eq!(get_json(&mis, list, "r").await.0, 403);
+    assert_eq!(
+        get_json(&mis, "/api/apps/demo/records/me/notes", "s")
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        get_json(&mis, &format!("{list}?q=%7Bnot-json"), "s")
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        get_json(&mis, "/api/apps/..x/records/shared/notes", "s")
+            .await
+            .0,
+        404
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 

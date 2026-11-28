@@ -198,6 +198,21 @@ enum AppsCmd {
         #[arg(long)]
         title: Option<String>,
     },
+    /// Print the live app's records as JSON: a collection's page (`--q` is a query as JSON, e.g.
+    /// '{"where":{"kind":{"eq":"birthday"}},"limit":10}'), or one record with its `id`.
+    Records {
+        slug: String,
+        collection: String,
+        id: Option<String>,
+        /// `shared` (every member's) or `me` (one user's; needs `--user`).
+        #[arg(long, default_value = "shared")]
+        space: String,
+        /// Whose `me` records: an email.
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long)]
+        q: Option<String>,
+    },
     /// Replace the app's records with snapshot `name` (one taken first undoes it).
     Restore {
         slug: String,
@@ -352,6 +367,27 @@ async fn apps(args: &Args, cmd: &AppsCmd) -> Result<()> {
         AppsCmd::Unshare { slug, email } => {
             set_member(args, &client, &base, slug, email, None).await?;
             println!("{slug}: no longer shared with {email}");
+        }
+        AppsCmd::Records {
+            slug,
+            collection,
+            id,
+            space,
+            user,
+            q,
+        } => {
+            let mut url = reqwest::Url::parse(&base)?;
+            url.path_segments_mut()
+                .map_err(|()| anyhow::anyhow!("bad base url"))?
+                .extend(["api", "apps", slug, "records", space, collection])
+                .extend(id);
+            let params = user
+                .iter()
+                .map(|u| ("user", u))
+                .chain(q.iter().map(|q| ("q", q)));
+            url.query_pairs_mut().extend_pairs(params);
+            let req = client.get(url);
+            println!("{}", call(args, req).await?);
         }
         AppsCmd::Backups { slug } => {
             let url = format!("{base}/api/apps/{slug}/backups");
